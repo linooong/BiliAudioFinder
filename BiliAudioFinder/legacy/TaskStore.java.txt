@@ -1,0 +1,15 @@
+package com.example.biliaudio;
+import android.content.Context;
+import android.content.ContentValues;
+import android.database.Cursor;
+import android.database.sqlite.SQLiteDatabase;
+import android.database.sqlite.SQLiteOpenHelper;
+public final class TaskStore extends SQLiteOpenHelper {
+ public TaskStore(Context c){super(c,"downloads.db",null,1);}
+ @Override public void onCreate(SQLiteDatabase db){db.execSQL("CREATE TABLE tasks(id INTEGER PRIMARY KEY AUTOINCREMENT,url TEXT NOT NULL,name TEXT NOT NULL,state TEXT NOT NULL,done INTEGER DEFAULT 0,total INTEGER DEFAULT -1,etag TEXT,modified TEXT,error TEXT)");}
+ @Override public void onUpgrade(SQLiteDatabase db,int oldV,int newV){}
+ public synchronized long add(String url,String name){ContentValues v=new ContentValues();v.put("url",url);v.put("name",name);v.put("state","QUEUED");return getWritableDatabase().insertOrThrow("tasks",null,v);}
+ public synchronized Cursor all(){return getReadableDatabase().rawQuery("SELECT * FROM tasks ORDER BY id DESC LIMIT 100",null);}
+ public synchronized void update(long id,String state,long done,long total,String etag,String modified,String error){ContentValues v=new ContentValues();v.put("state",state);v.put("done",done);v.put("total",total);v.put("etag",etag);v.put("modified",modified);v.put("error",error);getWritableDatabase().update("tasks",v,"id=?",new String[]{""+id});}
+ public synchronized void markInterrupted(){getWritableDatabase().execSQL("UPDATE tasks SET state='PAUSED',error='上次下载中断' WHERE state IN ('RUNNING','QUEUED')");}
+}

@@ -1,0 +1,61 @@
+package com.example.biliaudio;
+import android.content.Context;
+import android.database.Cursor;
+import android.os.Environment;
+import java.io.*;
+import java.net.*;
+import java.util.concurrent.*;
+import java.util.*;
+public final class ResumableDownloads {
+ private final TaskStore store; private final File dir;
+ private final ExecutorService pool=Executors.newFixedThreadPool(2);
+ private final Map<Long,Control> active=new ConcurrentHashMap<>();
+ private static final class Control { volatile boolean pause,cancel; volatile HttpURLConnection conn; }
+ public ResumableDownloads(Context ctx,TaskStore db){store=db;dir=ctx.getExternalFilesDir(Environment.DIRECTORY_MUSIC);if(dir==null)throw new IllegalStateException("存储不可用");store.markInterrupted();}
+ public File directory(){return dir;}
+ public long enqueue(String url){String name=System.currentTimeMillis()+"_"+UUID.randomUUID()+AudioFileTypes.extensionFromUrl(url);long id=store.add(url,name);resume(id);return id;}
+ public void pause(long id){Control c=active.get(id);if(c!=null){c.pause=true;if(c.conn!=null)c.conn.disconnect();}}
+ public void cancel(long id){Control c=active.get(id);if(c!=null){c.cancel=true;if(c.conn!=null)c.conn.disconnect();}else {store.update(id,"CANCELLED",0,-1,null,null,null);}}
+ public void resume(long id){Control c=new Control();if(active.putIfAbsent(id,c)!=null)return;pool.submit(()->{try{run(id,c);}finally{active.remove(id);}});}
+ private void run(long id,Control ctl){
+  String url,name,oldEtag,oldModified;long oldTotal;
+  try(Cursor r=store.getReadableDatabase().rawQuery("SELECT url,name,etag,modified,total,state FROM tasks WHERE id=?",new String[]{""+id})){
+   if(!r.moveToFirst())return;
+   String state=r.getString(5);if("DONE".equals(state)||"CANCELLED".equals(state))return;
+   url=r.getString(0);name=r.getString(1);oldEtag=r.getString(2);oldModified=r.getString(3);oldTotal=r.getLong(4);
+  }
+  File part=new File(dir,name+".part"),dest=new File(dir,name);long offset=part.exists()?part.length():0;
+  HttpURLConnection conn=null;long done=offset,total=oldTotal;String etag=oldEtag,modified=oldModified;
+  try {
+   if(!"https".equalsIgnoreCase(UriHelper.scheme(url)))throw new IOException("只允许 HTTPS");
+   conn=(HttpURLConnection)new URL(url).openConnection();ctl.conn=conn;conn.setConnectTimeout(12000);conn.setReadTimeout(12000);
+   conn.setRequestProperty("Accept-Encoding","identity");conn.setRequestProperty("User-Agent","BiliAudioFinder/10");
+   String ifRange=HttpRangeValidator.ifRange(oldEtag,oldModified);
+   if(offset>0 && ifRange!=null){conn.setRequestProperty("Range","bytes="+offset+"-");conn.setRequestProperty("If-Range",ifRange);}
+   else if(offset>0){offset=0;}
+   int code=conn.getResponseCode();
+   HttpRangeValidator.Decision decision=HttpRangeValidator.decide(offset,oldTotal,oldEtag,oldModified,code,conn.getHeaderField("Content-Range"),conn.getContentLengthLong(),conn.getHeaderField("ETag"),conn.getHeaderField("Last-Modified"));
+   if(decision.action==HttpRangeValidator.Action.FAIL)throw new IOException(decision.reason);
+   if(decision.action==HttpRangeValidator.Action.COMPLETE){throw new IOException("416 文件大小一致，但尚未校验完整性；请重新下载");}
+   boolean append=decision.action==HttpRangeValidator.Action.APPEND;
+   if(!append){done=0;etag=null;modified=null;}
+   total=decision.total;etag=conn.getHeaderField("ETag");modified=conn.getHeaderField("Last-Modified");
+   store.update(id,"RUNNING",done,total,etag,modified,null);
+   try(InputStream in=conn.getInputStream();FileOutputStream out=new FileOutputStream(part,append)){
+    byte[] buf=new byte[65536];int n;long last=0;
+    while((n=in.read(buf))!=-1){if(ctl.cancel||ctl.pause)break;out.write(buf,0,n);done+=n;
+     if(System.currentTimeMillis()-last>600){store.update(id,"RUNNING",done,total,etag,modified,null);last=System.currentTimeMillis();}}
+    out.getFD().sync();
+   }
+   if(ctl.cancel){part.delete();store.update(id,"CANCELLED",0,-1,null,null,null);}
+   else if(ctl.pause)store.update(id,"PAUSED",done,total,etag,modified,null);
+   else if(total>=0&&done!=total)throw new IOException("下载长度与 Content-Range/Length 不符");
+   else if(dest.exists())throw new IOException("目标文件已存在");
+   else if(part.renameTo(dest))store.update(id,"DONE",done,total,etag,modified,null);
+   else throw new IOException("文件重命名失败");
+  }catch(Exception e){if(ctl.cancel){part.delete();store.update(id,"CANCELLED",0,-1,null,null,null);}else store.update(id,ctl.pause?"PAUSED":"FAILED",part.exists()?part.length():0,total,etag,modified,e.getMessage());}
+  finally{if(conn!=null)conn.disconnect();ctl.conn=null;}
+ }
+ public void shutdown(){for(Control c:active.values()){c.pause=true;if(c.conn!=null)c.conn.disconnect();}pool.shutdown();}
+ private static final class UriHelper {static String scheme(String s){try{return new URI(s).getScheme();}catch(Exception e){return "";}}}
+}
